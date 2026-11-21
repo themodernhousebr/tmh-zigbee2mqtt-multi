@@ -7,6 +7,8 @@ import argparse
 import json
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -15,6 +17,8 @@ UPSTREAM_BASE = "https://raw.githubusercontent.com/zigbee2mqtt/hassio-zigbee2mqt
 TEXT_FILES = ("CHANGELOG.md", "DOCS.md", "README.md")
 BINARY_FILES = ("icon.png", "logo.png")
 SLOT_RE = re.compile(r"tmh_zigbee2mqtt_(\d+)$")
+DOWNLOAD_ATTEMPTS = 4
+RETRYABLE_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 def wanted_slots() -> int:
@@ -42,11 +46,34 @@ def download(name: str) -> bytes:
     if not ref_match or ".." in ref_match.group(1):
         raise ValueError("upstream.yaml deve conter uma ref Git válida")
     upstream = f"{UPSTREAM_BASE}/{ref_match.group(1)}/zigbee2mqtt"
+    url = f"{upstream}/{name}"
     request = urllib.request.Request(
-        f"{upstream}/{name}", headers={"User-Agent": "tmh-zigbee2mqtt-sync"}
+        url, headers={"User-Agent": "tmh-zigbee2mqtt-sync"}
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read()
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            retryable = error.code in RETRYABLE_HTTP_STATUS
+            if not retryable or attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            reason = f"HTTP {error.code}"
+        except (urllib.error.URLError, TimeoutError) as error:
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            reason = str(getattr(error, "reason", error))
+
+        wait_seconds = 2 ** attempt
+        print(
+            f"Aviso: falha temporária ao baixar {name} ({reason}). "
+            f"Nova tentativa {attempt + 1}/{DOWNLOAD_ATTEMPTS} em "
+            f"{wait_seconds}s...",
+            file=sys.stderr,
+        )
+        time.sleep(wait_seconds)
+
+    raise RuntimeError(f"Falha inesperada ao baixar {url}")
 
 
 def transformed_config(source: bytes, number: int) -> bytes:
